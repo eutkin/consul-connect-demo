@@ -1,0 +1,308 @@
+networks:
+  # Network for Consul and Vault servers
+  consul-vault-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+  
+  # Network for Alice (VM 1 emulation)
+  alice-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.21.0.0/24
+  
+  # Network for Bob (VM 2 emulation)
+  bob-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.22.0.0/24
+
+services:
+  # ============================================
+  # Consul Server (in consul-vault-net)
+  # ============================================
+  consul-server:
+    image: hashicorp/consul:latest
+    container_name: consul-server
+    hostname: consul-server
+    networks:
+      consul-vault-net:
+        ipv4_address: 172.20.0.10
+      alice-net:
+        ipv4_address: 172.21.0.10
+      bob-net:
+        ipv4_address: 172.22.0.10
+    ports:
+      - "8500:8500"
+      - "8600:8600/udp"
+    volumes:
+      - ./consul/server-config.json:/consul/config/server-config.json
+      - consul-data:/consul/data
+    command: agent -config-file=/consul/config/server-config.json
+    healthcheck:
+      test: ["CMD", "consul", "members"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ============================================
+  # Vault Server (in consul-vault-net)
+  # ============================================
+  vault-server:
+    image: hashicorp/vault:latest
+    container_name: vault-server
+    hostname: vault-server
+    networks:
+      consul-vault-net:
+        ipv4_address: 172.20.0.20
+      alice-net:
+        ipv4_address: 172.21.0.20
+      bob-net:
+        ipv4_address: 172.22.0.20
+    ports:
+      - "8200:8200"
+    volumes:
+      - ./vault/server-config.hcl:/vault/config/server-config.hcl
+      - vault-data:/vault/data
+    environment:
+      VAULT_ADDR: http://0.0.0.0:8200
+      VAULT_API_ADDR: http://vault-server:8200
+    command: server -config=/vault/config/server-config.hcl
+    cap_add:
+      - IPC_LOCK
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ============================================
+  # Init Container (setup Consul KV and Vault)
+  # ============================================
+  init-setup:
+    build:
+      context: .
+      dockerfile: init/Dockerfile
+    container_name: init-setup
+    networks:
+      - consul-vault-net
+    depends_on:
+      consul-server:
+        condition: service_healthy
+      vault-server:
+        condition: service_healthy
+    environment:
+      CONSUL_HTTP_ADDR: http://consul-server:8500
+      VAULT_ADDR: http://vault-server:8200
+    restart: "no"
+
+  # ============================================
+  # Password Rotator (rotates Vault password every 30s)
+  # ============================================
+  password-rotator:
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile.rotator
+    container_name: password-rotator
+    networks:
+      - consul-vault-net
+    depends_on:
+      init-setup:
+        condition: service_completed_successfully
+    environment:
+      VAULT_ADDR: http://vault-server:8200
+      VAULT_TOKEN: root
+
+  # ============================================
+  # BOB DAEMON STACK (VM 2 emulation)
+  # ============================================
+  
+  # Bob Consul Agent
+  bob-consul-agent:
+    image: hashicorp/consul:latest
+    container_name: bob-consul-agent
+    hostname: bob-consul-agent
+    networks:
+      - bob-net
+    volumes:
+      - ./consul/bob-agent-config.json:/consul/config/agent-config.json
+      - ./consul/bob-service.json:/consul/config/bob-service.json
+    command: agent -config-file=/consul/config/agent-config.json
+    depends_on:
+      consul-server:
+        condition: service_healthy
+    environment:
+      CONSUL_HTTP_ADDR: http://172.22.0.10:8500
+
+  # Bob Consul Connect Sidecar Proxy
+  bob-sidecar-proxy:
+    image: hashicorp/consul:latest
+    container_name: bob-sidecar-proxy
+    hostname: bob-sidecar-proxy
+    networks:
+      - bob-net
+    command: >
+      sh -c "
+      sleep 10 &&
+      consul services register /consul/config/bob-service.json &&
+      consul connect proxy -sidecar-for bob -listen 0.0.0.0:21001
+      "
+    volumes:
+      - ./consul/bob-service.json:/consul/config/bob-service.json
+    depends_on:
+      - bob-consul-agent
+    environment:
+      CONSUL_HTTP_ADDR: http://bob-consul-agent:8500
+
+  # Bob Vault Agent
+  bob-vault-agent:
+    image: hashicorp/vault:latest
+    container_name: bob-vault-agent
+    hostname: bob-vault-agent
+    networks:
+      - bob-net
+    volumes:
+      - ./vault/bob-agent-config.hcl:/vault/config/agent-config.hcl
+      - ./vault/templates:/vault/templates
+    command: agent -config=/vault/config/agent-config.hcl
+    depends_on:
+      init-setup:
+        condition: service_completed_successfully
+    environment:
+      VAULT_ADDR: http://172.22.0.20:8200
+      VAULT_TOKEN: root
+
+  # Bob Grafana Alloy
+  bob-alloy:
+    image: grafana/alloy:latest
+    container_name: bob-alloy
+    hostname: bob-alloy
+    networks:
+      - bob-net
+    ports:
+      - "12346:12345"
+    volumes:
+      - ./alloy/bob-config.alloy:/etc/alloy/config.alloy
+    command: run /etc/alloy/config.alloy --server.http.listen-addr=0.0.0.0:12345 --storage.path=/var/lib/alloy/data
+
+  # Bob Daemon (Thrift Server)
+  bob-daemon:
+    build:
+      context: .
+      dockerfile: bob/Dockerfile
+    container_name: bob-daemon
+    hostname: bob-daemon
+    networks:
+      - bob-net
+    depends_on:
+      - bob-consul-agent
+      - bob-vault-agent
+      - bob-alloy
+      - password-rotator
+    environment:
+      CONSUL_HTTP_ADDR: http://bob-consul-agent:8500
+      VAULT_ADDR: http://172.22.0.20:8200
+      VAULT_TOKEN: root
+      ALLOY_OTLP_GRPC: bob-alloy:4317
+      SYSLOG_HOST: bob-alloy
+      SYSLOG_PORT: 514
+
+  # ============================================
+  # ALICE DAEMON STACK (VM 1 emulation)
+  # ============================================
+  
+  # Alice Consul Agent
+  alice-consul-agent:
+    image: hashicorp/consul:latest
+    container_name: alice-consul-agent
+    hostname: alice-consul-agent
+    networks:
+      - alice-net
+    volumes:
+      - ./consul/alice-agent-config.json:/consul/config/agent-config.json
+      - ./consul/alice-service.json:/consul/config/alice-service.json
+    command: agent -config-file=/consul/config/agent-config.json
+    depends_on:
+      consul-server:
+        condition: service_healthy
+    environment:
+      CONSUL_HTTP_ADDR: http://172.21.0.10:8500
+
+  # Alice Consul Connect Sidecar Proxy
+  alice-sidecar-proxy:
+    image: hashicorp/consul:latest
+    container_name: alice-sidecar-proxy
+    hostname: alice-sidecar-proxy
+    networks:
+      - alice-net
+    command: >
+      sh -c "
+      sleep 10 &&
+      consul services register /consul/config/alice-service.json &&
+      consul connect proxy -sidecar-for alice -listen 0.0.0.0:21000
+      "
+    volumes:
+      - ./consul/alice-service.json:/consul/config/alice-service.json
+    depends_on:
+      - alice-consul-agent
+      - bob-sidecar-proxy
+    environment:
+      CONSUL_HTTP_ADDR: http://alice-consul-agent:8500
+
+  # Alice Vault Agent
+  alice-vault-agent:
+    image: hashicorp/vault:latest
+    container_name: alice-vault-agent
+    hostname: alice-vault-agent
+    networks:
+      - alice-net
+    volumes:
+      - ./vault/alice-agent-config.hcl:/vault/config/agent-config.hcl
+    command: agent -config=/vault/config/agent-config.hcl
+    depends_on:
+      init-setup:
+        condition: service_completed_successfully
+    environment:
+      VAULT_ADDR: http://172.21.0.20:8200
+      VAULT_TOKEN: root
+
+  # Alice Grafana Alloy
+  alice-alloy:
+    image: grafana/alloy:latest
+    container_name: alice-alloy
+    hostname: alice-alloy
+    networks:
+      - alice-net
+    ports:
+      - "12345:12345"
+    volumes:
+      - ./alloy/alice-config.alloy:/etc/alloy/config.alloy
+    command: run /etc/alloy/config.alloy --server.http.listen-addr=0.0.0.0:12345 --storage.path=/var/lib/alloy/data
+
+  # Alice Daemon (Thrift Client)
+  alice-daemon:
+    build:
+      context: .
+      dockerfile: alice/Dockerfile
+    container_name: alice-daemon
+    hostname: alice-daemon
+    networks:
+      - alice-net
+    depends_on:
+      - alice-consul-agent
+      - alice-vault-agent
+      - alice-alloy
+      - alice-sidecar-proxy
+      - bob-daemon
+    environment:
+      CONSUL_HTTP_ADDR: http://alice-consul-agent:8500
+      ALLOY_OTLP_GRPC: alice-alloy:4317
+      SYSLOG_HOST: alice-alloy
+      SYSLOG_PORT: 514
+
+volumes:
+  consul-data:
+  vault-data:

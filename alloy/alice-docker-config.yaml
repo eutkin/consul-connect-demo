@@ -1,0 +1,26 @@
+# Docker-specific configuration for Alice Alloy
+server:
+  log_level: info
+  
+receivers:
+  syslog:
+    protocol: rfc3164
+    location: 0.0.0.0:514
+    
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+exporters:
+  logging:
+    loglevel: debug
+    
+service:
+  pipelines:
+    logs:
+      receivers: [syslog]
+      exporters: [logging]
+    traces:
+      receivers: [otlp]
+      exporters: [logging]

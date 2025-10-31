@@ -1,0 +1,19 @@
+{
+  "service": {
+    "name": "alice",
+    "port": 8080,
+    "connect": {
+      "sidecar_service": {
+        "proxy": {
+          "upstreams": [
+            {
+              "destination_name": "bob",
+              "local_bind_address": "127.0.0.1",
+              "local_bind_port": 21000
+            }
+          ]
+        }
+      }
+    }
+  }
+}

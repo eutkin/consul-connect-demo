@@ -1,0 +1,8 @@
+FROM registry.access.redhat.com/ubi8/ubi-minimal:latest
+
+RUN microdnf install -y curl && microdnf clean all
+
+COPY scripts/rotate-password.sh /rotate-password.sh
+RUN chmod +x /rotate-password.sh
+
+CMD ["/rotate-password.sh"]

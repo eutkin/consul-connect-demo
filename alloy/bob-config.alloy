@@ -1,0 +1,83 @@
+// Grafana Alloy configuration for Bob daemon
+
+// Syslog receiver for logs from Bob daemon
+loki.source.syslog "bob_logs" {
+  listener {
+    address  = "0.0.0.0:514"
+    protocol = "udp"
+    labels   = {
+      job      = "bob-daemon",
+      service  = "bob",
+      component = "syslog",
+    }
+  }
+  forward_to = [loki.write.console.receiver]
+}
+
+// Loki writer to console (for demo purposes)
+loki.write "console" {
+  endpoint {
+    url = "http://localhost:3100/loki/api/v1/push"
+    
+    // For demo, we'll just log to stdout
+    // In production, this would point to a real Loki instance
+  }
+  
+  // Write to stdout for demonstration
+  external_labels = {
+    cluster = "consul-demo",
+    daemon  = "bob",
+  }
+}
+
+// OpenTelemetry receiver for traces
+otelcol.receiver.otlp "bob_traces" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  
+  output {
+    traces  = [otelcol.processor.batch.default.input]
+  }
+}
+
+// Batch processor for traces
+otelcol.processor.batch "default" {
+  output {
+    traces  = [otelcol.exporter.logging.default.input]
+  }
+}
+
+// Logging exporter for traces (outputs to stdout)
+otelcol.exporter.logging "default" {
+  verbosity           = "detailed"
+  sampling_initial    = 100
+  sampling_thereafter = 100
+}
+
+// Prometheus metrics about Alloy itself
+prometheus.exporter.self "alloy" { }
+
+prometheus.scrape "alloy" {
+  targets    = prometheus.exporter.self.alloy.targets
+  forward_to = [prometheus.remote_write.console.receiver]
+}
+
+prometheus.remote_write "console" {
+  endpoint {
+    url = "http://localhost:9090/api/v1/write"
+    
+    // For demo purposes
+  }
+  
+  external_labels = {
+    cluster = "consul-demo",
+    daemon  = "bob",
+  }
+}
+
+// Logging configuration
+logging {
+  level  = "info"
+  format = "logfmt"
+}

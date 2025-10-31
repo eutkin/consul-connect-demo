@@ -1,0 +1,23 @@
+{
+  "service": {
+    "name": "bob",
+    "address": "bob-daemon",
+    "port": 9000,
+    "connect": {
+      "sidecar_service": {
+        "port": 21001,
+        "proxy": {
+          "local_service_address": "127.0.0.1:9000"
+        }
+      }
+    },
+    "checks": [
+      {
+        "name": "Bob Thrift Server Health",
+        "tcp": "bob-daemon:9000",
+        "interval": "10s",
+        "timeout": "2s"
+      }
+    ]
+  }
+}
